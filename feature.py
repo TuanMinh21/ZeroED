@@ -283,8 +283,9 @@ def feat_gen(dataset, col_num, col_name, related_attrs_dict, pre_funcs_for_attr,
                                     dirty_csv.iloc[row, col_num], resp_path)
         feature_list.append(feature)
         feature_all_dict.update(feat_single_dict_tmp)
+    feat_arr = np.nan_to_num(np.array(feature_list, dtype=float), nan=0.0, posinf=0.0, neginf=0.0)
     scaler = MinMaxScaler()
-    feature_list = scaler.fit_transform(np.array(feature_list))
+    feature_list = scaler.fit_transform(feat_arr)
     # feature_dict[col] = np.array(feature_list)  
     return np.array(feature_list), feature_all_dict
 
@@ -306,12 +307,21 @@ def cluster(dataset, cluster_method, n_method, col_num, related_attrs_dict, pre_
         n_clusters = len(dirty_csv.loc[:, [col_name] + related_attrs].drop_duplicates())
 
     if cluster_method == 'KMeans':
-        kmeans = KMeans(n_clusters=n_clusters, random_state=42)
+        kmeans = KMeans(n_clusters=n_clusters, random_state=42, n_init=10)
         kmeans.fit(feat)
         labels = kmeans.labels_
         cluster_centers = kmeans.cluster_centers_
-        closest, _ = pairwise_distances_argmin_min(cluster_centers, feat)
-        clusters = [np.where(labels == i)[0].tolist() for i in range(n_clusters)]
+        closest = []
+        clusters = []
+        for i in range(n_clusters):
+            cluster_indices = np.where(labels == i)[0]
+            if len(cluster_indices) == 0:
+                continue
+            cluster_points = feat[cluster_indices]
+            distances = np.linalg.norm(cluster_points - cluster_centers[i], axis=1)
+            closest_idx_in_cluster = int(cluster_indices[np.argmin(distances)])
+            closest.append(closest_idx_in_cluster)
+            clusters.append(cluster_indices.tolist())
     elif cluster_method == 'RANDOM':
         np.random.seed(0)
         closest = np.random.choice(len(feat), size=n_clusters, replace=False)

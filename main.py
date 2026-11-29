@@ -555,8 +555,9 @@ def process_cluster(n_method, CLUSTER_READ, dataset, read_path, resp_path, dirty
     center_value_dict = {}  
     feature_all_dict = defaultdict(default_dict_of_lists)
     if not CLUSTER_READ:
+        cluster_method = config.get('model', {}).get('cluster_method', 'KMeans') if 'config' in globals() else 'KMeans'
         with multiprocessing.Pool(len(all_attrs)) as pool:
-            results = [pool.apply_async(cluster, args=(dataset, 'RANDOM', n_method, col, related_attrs_dict, pre_funcs_for_attr, resp_path)) for col in range(len(all_attrs))]
+            results = [pool.apply_async(cluster, args=(dataset, cluster_method, n_method, col, related_attrs_dict, pre_funcs_for_attr, resp_path)) for col in range(len(all_attrs))]
             for result in results:
                 col, center_list, cluster_list, val_feat_dict, feature_dict_attr = result.get()
                 cluster_list.insert(0, center_list)
@@ -711,42 +712,101 @@ def measure_llm_label(resp_path, clean_csv, all_attrs, related_attrs_dict, gt_wr
 
 
 def err_pat_in_text_attr(attr):
-    pattern = fr'"value_row":\s*(".*?"),\s*\n\s*"error_analysis":\s*"[^"]*",\s*\n\s*"has_error_in_{attr}_value":\s*true'
+    pattern = fr'"value_row"\s*:\s*("(?:\\.|[^"\\])*")\s*,\s*"error_analysis"\s*:\s*"(?:\\.|[^"\\])*"\s*,\s*"has_error_in_{re.escape(attr)}_value"\s*:\s*true'
     return pattern
 
 
 def right_pat_in_text_attr(attr):
-    pattern = fr'"value_row":\s*(".*?"),\s*\n\s*"error_analysis":\s*"[^"]*",\s*\n\s*"has_error_in_{attr}_value":\s*false'
+    pattern = fr'"value_row"\s*:\s*("(?:\\.|[^"\\])*")\s*,\s*"error_analysis"\s*:\s*"(?:\\.|[^"\\])*"\s*,\s*"has_error_in_{re.escape(attr)}_value"\s*:\s*false'
     return pattern
 
 
+def _canon_value_row(val_obj):
+    if isinstance(val_obj, dict):
+        return json.dumps({str(k): str(v) for k, v in val_obj.items()}, sort_keys=True, ensure_ascii=False)
+    if isinstance(val_obj, str):
+        s = val_obj.strip()
+        for parser in (json.loads, ast.literal_eval):
+            try:
+                parsed = parser(s)
+                if isinstance(parsed, dict):
+                    return json.dumps({str(k): str(v) for k, v in parsed.items()}, sort_keys=True, ensure_ascii=False)
+            except Exception:
+                pass
+        return normalize_string(s)
+    return normalize_string(str(val_obj))
+
+
 def extract_llm_label_res(all_attrs, error_checking_res_directory, cluster_index_dict, center_value_dict):
-    all_extracted_values = defaultdict(list)
+    all_extracted_values = defaultdict(set)
+    decoder = json.JSONDecoder()
     for attr in all_attrs:
-        content = ""
+        err_key = f"has_error_in_{attr}_value"
         with open(os.path.join(error_checking_res_directory, f'error_checking_{attr}.txt'), 'r', encoding='utf-8') as f:
-            content = f.read()
-        content = content.replace('\\+', '').replace('\\n', '\n')
-        wrong_pattern = err_pat_in_text_attr(attr)
-        matches = re.finditer(wrong_pattern, content)
-        all_extracted_values[attr].extend([match.group(1).replace("':'", "': '").replace(',', ', ').replace(',  ', ', ').replace('"', "'") for match in matches])
-        all_extracted_values[attr] = [normalize_string(match).replace('"{', '{', 1)[:-1] for match in all_extracted_values[attr]]
-        all_extracted_values[attr] = list(set(all_extracted_values[attr])) 
-        # # try handling conflictions
-        right_pattern = right_pat_in_text_attr(attr)
-        right_matches = re.finditer(right_pattern, content)
-        right_matches = [match.group(1).replace("':'", "': '").replace(',', ', ').replace(',  ', ', ').replace('"', "'") for match in right_matches]
-        right_matches = [normalize_string(match).replace('"{', '{', 1)[:-1] for match in right_matches]
-        all_extracted_values[attr] = [extr_vals for extr_vals in all_extracted_values[attr] if extr_vals not in right_matches]
+            raw_content = f.read()
+
+        wrong_canon = set()
+        right_canon = set()
+
+        # 1. Structured JSON scan (handles single-line, multi-line, escaped quotes, any key order)
+        idx = 0
+        n = len(raw_content)
+        while idx < n:
+            brace_pos = raw_content.find('{', idx)
+            if brace_pos == -1:
+                break
+            try:
+                obj, end_pos = decoder.raw_decode(raw_content, brace_pos)
+                idx = end_pos
+                entries = []
+                if isinstance(obj, dict):
+                    if isinstance(obj.get('entries'), list):
+                        entries.extend(e for e in obj['entries'] if isinstance(e, dict))
+                    elif 'value_row' in obj and err_key in obj:
+                        entries.append(obj)
+                for entry in entries:
+                    if 'value_row' not in entry or err_key not in entry:
+                        continue
+                    canon = _canon_value_row(entry['value_row'])
+                    flag = entry[err_key]
+                    is_err = (flag is True) or (isinstance(flag, str) and flag.strip().lower() == 'true')
+                    is_clean = (flag is False) or (isinstance(flag, str) and flag.strip().lower() == 'false')
+                    if is_err:
+                        wrong_canon.add(canon)
+                    elif is_clean:
+                        right_canon.add(canon)
+            except Exception:
+                idx = brace_pos + 1
+
+        # 2. Fallback whitespace-tolerant regex for any truncated/malformed JSON blocks
+        content = raw_content.replace('\\+', '').replace('\\n', '\n')
+        for m in re.finditer(err_pat_in_text_attr(attr), content, re.IGNORECASE):
+            try:
+                unquoted = json.loads(m.group(1))
+            except Exception:
+                unquoted = m.group(1).strip('"')
+            wrong_canon.add(_canon_value_row(unquoted))
+        for m in re.finditer(right_pat_in_text_attr(attr), content, re.IGNORECASE):
+            try:
+                unquoted = json.loads(m.group(1))
+            except Exception:
+                unquoted = m.group(1).strip('"')
+            right_canon.add(_canon_value_row(unquoted))
+
+        all_extracted_values[attr] = wrong_canon - right_canon
+
+    res_dict = {}
     for key, value in center_value_dict.items():
         temp_list = []
-        for i in range(len(value)): 
-            if normalize_string(str(value[i])) in all_extracted_values[key]:
+        for i in range(len(value)):
+            if _canon_value_row(value[i]) in all_extracted_values[key]:
                 temp_list.append((cluster_index_dict[key][0][i], value[i], 1))
             else:
                 temp_list.append((cluster_index_dict[key][0][i], value[i], 0))
-        center_index_value_label_dict[key] = temp_list
-    return center_index_value_label_dict
+        res_dict[key] = temp_list
+    if 'center_index_value_label_dict' in globals() and isinstance(globals()['center_index_value_label_dict'], dict):
+        globals()['center_index_value_label_dict'].update(res_dict)
+    return res_dict
 
 
 def label_prop(resp_path, dirty_path, clean_path, cluster_index_dict, center_index_value_label_dict):
@@ -1020,6 +1080,12 @@ if __name__ == "__main__":
                 process_gen_err_data(ERR_GEN_USE, ERR_GEN_READ, read_err_gen_path, err_gen_directory, dirty_csv, all_attrs, related_attrs_dict, center_index_value_label_dict, err_gen_dict, logger)
             total_time += t.duration
             
+            # Inherit preliminary clean functions (funcs_pre) when an attribute had 0 labeled errors in centers
+            if PRE_FUNC_USE:
+                for attr in all_attrs:
+                    if len(funcs_for_attr[attr]['clean']) == 0 and len(pre_funcs_for_attr.get(attr, {}).get('clean', [])) > 0:
+                        funcs_for_attr[attr]['clean'].extend(list(dict.fromkeys(pre_funcs_for_attr[attr]['clean'])))
+
             func_num = 0
             for attr in all_attrs:
                 func_num += len(funcs_for_attr[attr]['clean'])
