@@ -13,5 +13,6 @@ llm_calls.jsonl
 
 # Experiment outputs and archives
 result/
+results/
 *.zip
 *.tar.gz

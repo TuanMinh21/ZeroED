@@ -1,7 +1,10 @@
 import concurrent
 import csv
+import datetime as _dt_mod
+import math
 import os
 import re
+import string
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -64,11 +67,25 @@ def count_attribute_value_pairs(csv_filepath):
 
 
 def execute_func(function_code, val, attr):
-    # Define a local scope to execute our function
+    exec_globals = dict(globals())
+    exec_globals.update({
+        're': re,
+        'math': math,
+        'string': string,
+        'datetime': _dt_mod.datetime,
+        'np': np,
+        'pd': pd,
+    })
     local_scope = {}
-    exec(function_code, globals(), local_scope)
-    function_name = list(local_scope.keys())[0]
-    function = local_scope[function_name]
+    exec(function_code, exec_globals, local_scope)
+    exec_globals.update(local_scope)
+    candidates = [
+        v for k, v in local_scope.items()
+        if callable(v) and ('is_clean' in k or 'is_dirty' in k)
+    ]
+    if not candidates:
+        candidates = [v for v in local_scope.values() if callable(v)]
+    function = candidates[-1]
     return function(val, attr)
 
 

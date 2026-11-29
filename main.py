@@ -1,11 +1,14 @@
 import argparse
 import ast
+import datetime as _dt_mod
 import json
+import math
 import multiprocessing
 import os
 import pickle
 import random
 import re
+import string
 import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -45,6 +48,8 @@ def subtask_det_initial(val_list, attr_name):
 
 
 def extract_func(text_content):
+    if not text_content:
+        return [], []
     try:
         code_blocks = re.findall(r'```(.*?)```', text_content, re.DOTALL)
     except re.error as e:
@@ -52,18 +57,71 @@ def extract_func(text_content):
         return [], []
     clean_func_list = []
     dirty_func_list = []
-    for code_block in code_blocks:
-        functions = re.findall(r'def \w+\(.*?\):\n(?:[ \t]*\n)*(?: .*\n)+', code_block)
-        for function in functions:
-            try:
-                function_name = re.findall(r'def (\w+)', function)[0]
-            except IndexError:
-                print("Function name not found in the function definition.")
-                continue
-            if 'is_clean' in function_name:
-                clean_func_list.append(function)
-            elif 'is_dirty' in function_name:
-                dirty_func_list.append(function)
+    for raw_block in code_blocks:
+        cleaned_block = re.sub(r'^[A-Za-z0-9_+-]*[ \t]*\n', '', raw_block)
+        parsed_ok = False
+        try:
+            tree = ast.parse(cleaned_block)
+            parsed_ok = True
+        except SyntaxError:
+            tree = None
+
+        if parsed_ok and tree is not None:
+            top_defs = {}
+            top_helpers = {}
+            for node in tree.body:
+                seg = ast.get_source_segment(cleaned_block, node)
+                if not seg:
+                    continue
+                if isinstance(node, ast.FunctionDef):
+                    top_defs[node.name] = (node, seg.strip() + '\n')
+                elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                    for alias in node.names:
+                        bound = alias.asname or alias.name.split('.')[0]
+                        top_helpers[bound] = seg.strip() + '\n'
+                elif isinstance(node, ast.Assign):
+                    for target in node.targets:
+                        if isinstance(target, ast.Name):
+                            top_helpers[target.id] = seg.strip() + '\n'
+
+            for fname, (fnode, fseg) in top_defs.items():
+                if 'is_clean' not in fname and 'is_dirty' not in fname:
+                    continue
+                needed_lines = []
+                visited = set()
+
+                def _collect_deps(curr_node):
+                    used = {n.id for n in ast.walk(curr_node) if isinstance(n, ast.Name)}
+                    for u in sorted(used):
+                        if u == fname or u in visited:
+                            continue
+                        if u in top_helpers:
+                            visited.add(u)
+                            needed_lines.append(top_helpers[u])
+                        elif u in top_defs:
+                            visited.add(u)
+                            dep_node, dep_seg = top_defs[u]
+                            _collect_deps(dep_node)
+                            needed_lines.append(dep_seg)
+
+                _collect_deps(fnode)
+                full_code = ''.join(needed_lines) + fseg
+                if 'is_clean' in fname:
+                    clean_func_list.append(full_code)
+                elif 'is_dirty' in fname:
+                    dirty_func_list.append(full_code)
+        else:
+            block_with_nl = cleaned_block if cleaned_block.endswith('\n') else cleaned_block + '\n'
+            functions = re.findall(r'def \w+\(.*?\):\n(?:[ \t]*\n|[ \t]+.*\n)+', block_with_nl)
+            for function in functions:
+                try:
+                    function_name = re.findall(r'def (\w+)', function)[0]
+                except IndexError:
+                    continue
+                if 'is_clean' in function_name:
+                    clean_func_list.append(function)
+                elif 'is_dirty' in function_name:
+                    dirty_func_list.append(function)
     return clean_func_list, dirty_func_list
 
 
@@ -212,13 +270,16 @@ def gen_err_funcs(attr, err_gen_dict):
     filtered_error_sublists = split_list_to_sublists(filtered_error, max_err_num)
     if len(filtered_error_sublists) > 2:
        filtered_error_sublists = filtered_error_sublists[:2]
-    funcs_for_attr = {}
+    funcs_for_attr = defaultdict(default_dict_of_lists)
     max_err_num = min(max_err_num, len(right_values))
     with ThreadPoolExecutor(max_workers=2*os.cpu_count()) as a_executor:
         a_results = [a_executor.submit(subtask_func_gen, attr, filtered_error_sublists[temp_idx], temp_idx, random.sample(right_values, max_err_num)) for temp_idx in range(len(filtered_error_sublists))]
         for a_future in as_completed(a_results):  
             attr_name, funcs_for_attr_gen = a_future.result()
-            funcs_for_attr.update(funcs_for_attr_gen)
+            funcs_for_attr[attr_name]['clean'].extend(funcs_for_attr_gen[attr_name]['clean'])
+            funcs_for_attr[attr_name]['dirty'].extend(funcs_for_attr_gen[attr_name]['dirty'])
+    funcs_for_attr[attr]['clean'] = list(dict.fromkeys(funcs_for_attr[attr]['clean']))
+    funcs_for_attr[attr]['dirty'] = list(dict.fromkeys(funcs_for_attr[attr]['dirty']))
     func_extract_file = open(os.path.join(funcs_directory, f"funcs_zgen_{attr}.txt"), 'w', encoding='utf-8')
     temp_clean_flist_str = "\n".join(funcs_for_attr[attr]['clean'])
     func_extract_file.write(temp_clean_flist_str)
@@ -227,11 +288,25 @@ def gen_err_funcs(attr, err_gen_dict):
 
 
 def execute_func(function_code, val, attr):
-    # Define a local scope to execute our function
+    exec_globals = dict(globals())
+    exec_globals.update({
+        're': re,
+        'math': math,
+        'string': string,
+        'datetime': _dt_mod.datetime,
+        'np': np,
+        'pd': pd,
+    })
     local_scope = {}
-    exec(function_code, globals(), local_scope)
-    function_name = list(local_scope.keys())[0]
-    function = local_scope[function_name]
+    exec(function_code, exec_globals, local_scope)
+    exec_globals.update(local_scope)
+    candidates = [
+        v for k, v in local_scope.items()
+        if callable(v) and ('is_clean' in k or 'is_dirty' in k)
+    ]
+    if not candidates:
+        candidates = [v for v in local_scope.values() if callable(v)]
+    function = candidates[-1]
     return function(val, attr)
 
 
@@ -415,6 +490,11 @@ def train_model(attr, feature_list, label_list, num_epochs):
     
     feat_np = np.array(feature_list)
     label_np = np.array(label_list)
+    unique_labels = np.unique(label_np)
+    if len(unique_labels) < 2:
+        if len(unique_labels) == 1 and unique_labels[0] == 1:
+            return attr, "FALLBACK_STAGE1", 'mlp', 'optimizer', "FALLBACK_STAGE1", 0
+        return attr, None, 'mlp', 'optimizer', "None", 0
     
     input_dim = feat_np.shape[1]  
     
@@ -960,26 +1040,33 @@ if __name__ == "__main__":
 
             # use init_det_right_dict to filter funcs_for_attr
             for attr in all_attrs:
+                if len(init_det_right_dict[attr]) == 0:
+                    continue
+                kept_funcs = []
                 for func in funcs_for_attr[attr]['clean']:
                     pass_num = 0
-                    if len(init_det_right_dict[attr]) == 0:
-                        continue
                     for val in init_det_right_dict[attr]:
                         if handle_func_exec(func, val[1], attr) == 1:
                             pass_num += 1
-                    if float(pass_num / len(init_det_right_dict[attr])) < 0.5:
-                        funcs_for_attr[attr]['clean'].remove(func)
+                    if float(pass_num / len(init_det_right_dict[attr])) >= 0.5:
+                        kept_funcs.append(func)
+                funcs_for_attr[attr]['clean'] = kept_funcs
             
             # use filtered funcs_for_attr to filter all det_right_list, with pass_num < 0.5
             for attr in all_attrs:
+                if len(funcs_for_attr[attr]['clean']) == 0:
+                    continue
+                to_remove = set()
                 for val in init_det_right_dict[attr]:
-                    flag = 0
                     pass_num = 0
                     for func in funcs_for_attr[attr]['clean']:
                         if handle_func_exec(func, val[1], attr) == 1:
                             pass_num += 1
-                    if float(pass_num / (len(funcs_for_attr[attr]['clean'])+1e-6)) < 0.5:
-                        det_right_list.remove((val[0], attr))
+                    if float(pass_num / len(funcs_for_attr[attr]['clean'])) < 0.5:
+                        to_remove.add((val[0], attr))
+                attr_right_total = sum(1 for _, a in det_right_list if a == attr)
+                if to_remove and len(to_remove) < attr_right_total:
+                    det_right_list = [item for item in det_right_list if item not in to_remove]
 
             for attr in all_attrs:
                 temp_func_list = []
@@ -1033,7 +1120,10 @@ if __name__ == "__main__":
             det_wrong_list = []
             
             for col, attr in tqdm(enumerate(all_attrs), desc="Making predictions", ncols=120):
-                wrong_cells = make_predictions(col, attr, dirty_csv, model_col, related_attrs_dict, funcs_for_attr, feature_all_dict, resp_path)
+                if model_col.get(attr) == "FALLBACK_STAGE1":
+                    wrong_cells = [(idx, attr) for idx, _ in init_det_wrong_dict[attr]]
+                else:
+                    wrong_cells = make_predictions(col, attr, dirty_csv, model_col, related_attrs_dict, funcs_for_attr, feature_all_dict, resp_path)
                 for cell in wrong_cells:
                     if cell not in det_wrong_list:
                         det_wrong_list.append(cell)

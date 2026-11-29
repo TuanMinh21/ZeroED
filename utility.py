@@ -102,8 +102,8 @@ def get_ans_from_llm(prompt, api_use=False):
         base_url = os.getenv("LLM_BASE_URL", "https://api.deepseek.com")
         model = os.getenv("LLM_MODEL", "deepseek-flash")
         temperature = float(os.getenv("LLM_TEMPERATURE", "0.0"))
-        max_tokens = int(os.getenv("LLM_MAX_TOKENS", "4096"))
-        timeout = float(os.getenv("LLM_TIMEOUT", "180.0"))
+        max_tokens = int(os.getenv("LLM_MAX_TOKENS", "32768"))
+        timeout = float(os.getenv("LLM_TIMEOUT", "300.0"))
         max_retries = int(os.getenv("LLM_MAX_RETRIES", "8"))
         system_prompt = os.getenv("LLM_SYSTEM_PROMPT", "You are a world-class data engineer, proficient in cleaning dirty data.")
         reasoning_effort = os.getenv("LLM_REASONING_EFFORT", "high")
@@ -146,13 +146,16 @@ def get_ans_from_llm(prompt, api_use=False):
                 log_file = os.getenv("LLM_LOG_FILE")
                 if log_file:
                     usage = getattr(completion_res, "usage", None)
+                    details = getattr(usage, "completion_tokens_details", None)
                     record = {
                         "time": time.strftime("%Y-%m-%d %H:%M:%S"),
                         "model": model,
                         "reasoning_effort": reasoning_effort,
                         "latency_s": round(time.time() - t0, 2),
+                        "finish_reason": getattr(completion_res.choices[0], "finish_reason", None),
                         "prompt_tokens": getattr(usage, "prompt_tokens", None),
                         "completion_tokens": getattr(usage, "completion_tokens", None),
+                        "reasoning_tokens": getattr(details, "reasoning_tokens", None),
                     }
                     try:
                         with open(log_file, "a", encoding="utf-8") as f:
