@@ -7,6 +7,8 @@ import pickle
 import random
 import re
 import time
+import warnings
+warnings.filterwarnings("ignore", category=SyntaxWarning)
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
@@ -73,7 +75,7 @@ def extract_err_info(text, attr):
     lines = text.split('\n')
     for line in lines:
         err_info = []
-        match = re.search(r'\[(.*?)\]', line)
+        match = re.search(r'\[(.*)\]', line)
         if match:
             try:
                 data = match.group().replace("Reason: '", "'Reason: ")
@@ -957,7 +959,7 @@ if __name__ == "__main__":
 
             # use init_det_right_dict to filter funcs_for_attr
             for attr in all_attrs:
-                for func in funcs_for_attr[attr]['clean']:
+                for func in list(funcs_for_attr[attr]['clean']):
                     pass_num = 0
                     if len(init_det_right_dict[attr]) == 0:
                         continue

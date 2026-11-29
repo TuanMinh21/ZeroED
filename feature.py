@@ -2,6 +2,8 @@ import concurrent
 import csv
 import os
 import re
+import warnings
+warnings.filterwarnings("ignore", category=SyntaxWarning)
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
