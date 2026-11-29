@@ -234,10 +234,17 @@ def task_gen_err_data(attr, dirty_csv, center_index_value_label_dict, related_at
     filtered_error.extend(wrong_values)
     for err in err_info:
         try:
-            if err[0] in all_attrs and str(err[-1]).strip() not in right_values and str(
-                    err[-1]).strip() not in wrong_values:
-                err_gen_dict[attr]['dirty'].append(err[3])
-                filtered_error.extend([f"{err[3]}, {err[2]}"])
+            if (
+                len(err) >= 4
+                and err[0] in all_attrs
+                and isinstance(err[3], dict)
+                and attr in err[3]
+                and str(err[-1]).strip() not in right_values
+                and str(err[-1]).strip() not in wrong_values
+            ):
+                norm_err_dict = {col: str(err[3].get(col, 'nan')) for col in [attr] + related_attrs}
+                err_gen_dict[attr]['dirty'].append(norm_err_dict)
+                filtered_error.extend([f"{norm_err_dict}, {err[2]}"])
         except IndexError as e:
             logger.error(f"\nError: {e}\n Handling Value: {err}\n Processing attribute: {attr}\n")
     err_gen_res_file = open(os.path.join(err_gen_directory, f"err_gen_res_{attr}.txt"), 'w', encoding='utf-8')
@@ -386,9 +393,9 @@ def task_distri_analys(attr, analyzer, dist_dir):
     distr_prompt_file = os.path.join(dist_dir, f'prompt_distri_analys_{attr}.txt')
     llm_prompt, examples = analyzer.generate_llm_prompt(attr)
     llm_response = get_ans_from_llm(llm_prompt, api_use=API_USE)
-    analyze_content = analyzer.analyze_data(attr, llm_response, output_file)
+    analyze_content = str(analyzer.analyze_data(attr, llm_response, output_file))
     with open(distr_prompt_file, 'w', encoding='utf-8') as f:
-        f.write(llm_prompt)
+        f.write(str(llm_prompt))
     with open(os.path.join(dist_dir, f'distri_analys_{attr}.txt'), 'w', encoding='utf-8') as f:
         f.write(analyze_content)
     return attr, analyze_content
@@ -441,10 +448,12 @@ def prep_train_feat(attr, dirty_csv, det_right_list, det_wrong_list, related_att
         feature = single_val_feat(val, fasttext_m, funcs_for_attr, attr, -1, list(dirty_csv.columns), feature_all_dict, resp_path)
         feature_list.append(feature)
         label_list.append(1)
+    target_cols = [attr] + related_attrs
     for val in tqdm(err_gen_dict[attr]['dirty'], ncols=120, desc=f"Processing {attr} generated errors"):
-        if len(err_gen_dict[attr]['dirty']) == 0 or len(err_gen_dict[attr]['dirty'][0].keys()) < len([attr]+related_attrs):
+        if not isinstance(val, dict) or attr not in val:
             continue
-        feature = single_val_feat(val, fasttext_m, funcs_for_attr, attr, -1, list(dirty_csv.columns), feature_all_dict, resp_path)
+        norm_val = {col: str(val.get(col, 'nan')) for col in target_cols}
+        feature = single_val_feat(norm_val, fasttext_m, funcs_for_attr, attr, -1, list(dirty_csv.columns), feature_all_dict, resp_path)
         feature_list.append(feature)
         label_list.append(1)
     return feature_list, label_list
