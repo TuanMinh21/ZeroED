@@ -32,7 +32,6 @@ def kb_gen_prompt(attr_name, dataset_name, idx_list, dirty_csv, attr_analy_conte
     return prompt
 
 
-# Alias for compatibility with main.py
 guide_gen_prompt = kb_gen_prompt
 
 
@@ -145,7 +144,6 @@ def pre_func_prompt(attr_name, data_example):
         "- Return True for clean values, False for dirty values\n"
         "- Use the naming convention 'is_clean_[judgment]'\n"
         "- Cover different perspectives of cleanliness as possible\n"
-        "- Make each function completely self-contained (import required libraries like re, math, datetime inside the function and do not rely on external variables or helper functions)\n"
         "- Do not contain blank lines inner functions\n\n"
 
 "Example function code snippet:\n"
@@ -176,7 +174,6 @@ def err_clean_func_prompt(attr_name, clean_info, errs_info):
         "- Return True for clean values, False for dirty values\n"
         "- Use the naming convention 'is_clean_[judgment]'\n"
         "- Cover different perspectives of cleanliness as possible\n"
-        "- Make each function completely self-contained (import required libraries like re, math, datetime inside the function and do not rely on external variables or helper functions)\n"
         "- Do not contain blank lines inner functions\n\n"
 
 "Example function code snippet:\n"

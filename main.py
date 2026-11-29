@@ -1,14 +1,11 @@
 import argparse
 import ast
-import datetime as _dt_mod
 import json
-import math
 import multiprocessing
 import os
 import pickle
 import random
 import re
-import string
 import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -48,8 +45,6 @@ def subtask_det_initial(val_list, attr_name):
 
 
 def extract_func(text_content):
-    if not text_content:
-        return [], []
     try:
         code_blocks = re.findall(r'```(.*?)```', text_content, re.DOTALL)
     except re.error as e:
@@ -57,71 +52,18 @@ def extract_func(text_content):
         return [], []
     clean_func_list = []
     dirty_func_list = []
-    for raw_block in code_blocks:
-        cleaned_block = re.sub(r'^[A-Za-z0-9_+-]*[ \t]*\n', '', raw_block)
-        parsed_ok = False
-        try:
-            tree = ast.parse(cleaned_block)
-            parsed_ok = True
-        except SyntaxError:
-            tree = None
-
-        if parsed_ok and tree is not None:
-            top_defs = {}
-            top_helpers = {}
-            for node in tree.body:
-                seg = ast.get_source_segment(cleaned_block, node)
-                if not seg:
-                    continue
-                if isinstance(node, ast.FunctionDef):
-                    top_defs[node.name] = (node, seg.strip() + '\n')
-                elif isinstance(node, (ast.Import, ast.ImportFrom)):
-                    for alias in node.names:
-                        bound = alias.asname or alias.name.split('.')[0]
-                        top_helpers[bound] = seg.strip() + '\n'
-                elif isinstance(node, ast.Assign):
-                    for target in node.targets:
-                        if isinstance(target, ast.Name):
-                            top_helpers[target.id] = seg.strip() + '\n'
-
-            for fname, (fnode, fseg) in top_defs.items():
-                if 'is_clean' not in fname and 'is_dirty' not in fname:
-                    continue
-                needed_lines = []
-                visited = set()
-
-                def _collect_deps(curr_node):
-                    used = {n.id for n in ast.walk(curr_node) if isinstance(n, ast.Name)}
-                    for u in sorted(used):
-                        if u == fname or u in visited:
-                            continue
-                        if u in top_helpers:
-                            visited.add(u)
-                            needed_lines.append(top_helpers[u])
-                        elif u in top_defs:
-                            visited.add(u)
-                            dep_node, dep_seg = top_defs[u]
-                            _collect_deps(dep_node)
-                            needed_lines.append(dep_seg)
-
-                _collect_deps(fnode)
-                full_code = ''.join(needed_lines) + fseg
-                if 'is_clean' in fname:
-                    clean_func_list.append(full_code)
-                elif 'is_dirty' in fname:
-                    dirty_func_list.append(full_code)
-        else:
-            block_with_nl = cleaned_block if cleaned_block.endswith('\n') else cleaned_block + '\n'
-            functions = re.findall(r'def \w+\(.*?\):\n(?:[ \t]*\n|[ \t]+.*\n)+', block_with_nl)
-            for function in functions:
-                try:
-                    function_name = re.findall(r'def (\w+)', function)[0]
-                except IndexError:
-                    continue
-                if 'is_clean' in function_name:
-                    clean_func_list.append(function)
-                elif 'is_dirty' in function_name:
-                    dirty_func_list.append(function)
+    for code_block in code_blocks:
+        functions = re.findall(r'def \w+\(.*?\):\n(?:[ \t]*\n)*(?: .*\n)+', code_block)
+        for function in functions:
+            try:
+                function_name = re.findall(r'def (\w+)', function)[0]
+            except IndexError:
+                print("Function name not found in the function definition.")
+                continue
+            if 'is_clean' in function_name:
+                clean_func_list.append(function)
+            elif 'is_dirty' in function_name:
+                dirty_func_list.append(function)
     return clean_func_list, dirty_func_list
 
 
@@ -234,17 +176,10 @@ def task_gen_err_data(attr, dirty_csv, center_index_value_label_dict, related_at
     filtered_error.extend(wrong_values)
     for err in err_info:
         try:
-            if (
-                len(err) >= 4
-                and err[0] in all_attrs
-                and isinstance(err[3], dict)
-                and attr in err[3]
-                and str(err[-1]).strip() not in right_values
-                and str(err[-1]).strip() not in wrong_values
-            ):
-                norm_err_dict = {col: str(err[3].get(col, 'nan')) for col in [attr] + related_attrs}
-                err_gen_dict[attr]['dirty'].append(norm_err_dict)
-                filtered_error.extend([f"{norm_err_dict}, {err[2]}"])
+            if err[0] in all_attrs and str(err[-1]).strip() not in right_values and str(
+                    err[-1]).strip() not in wrong_values:
+                err_gen_dict[attr]['dirty'].append(err[3])
+                filtered_error.extend([f"{err[3]}, {err[2]}"])
         except IndexError as e:
             logger.error(f"\nError: {e}\n Handling Value: {err}\n Processing attribute: {attr}\n")
     err_gen_res_file = open(os.path.join(err_gen_directory, f"err_gen_res_{attr}.txt"), 'w', encoding='utf-8')
@@ -277,16 +212,13 @@ def gen_err_funcs(attr, err_gen_dict):
     filtered_error_sublists = split_list_to_sublists(filtered_error, max_err_num)
     if len(filtered_error_sublists) > 2:
        filtered_error_sublists = filtered_error_sublists[:2]
-    funcs_for_attr = defaultdict(default_dict_of_lists)
+    funcs_for_attr = {}
     max_err_num = min(max_err_num, len(right_values))
     with ThreadPoolExecutor(max_workers=2*os.cpu_count()) as a_executor:
         a_results = [a_executor.submit(subtask_func_gen, attr, filtered_error_sublists[temp_idx], temp_idx, random.sample(right_values, max_err_num)) for temp_idx in range(len(filtered_error_sublists))]
         for a_future in as_completed(a_results):  
             attr_name, funcs_for_attr_gen = a_future.result()
-            funcs_for_attr[attr_name]['clean'].extend(funcs_for_attr_gen[attr_name]['clean'])
-            funcs_for_attr[attr_name]['dirty'].extend(funcs_for_attr_gen[attr_name]['dirty'])
-    funcs_for_attr[attr]['clean'] = list(dict.fromkeys(funcs_for_attr[attr]['clean']))
-    funcs_for_attr[attr]['dirty'] = list(dict.fromkeys(funcs_for_attr[attr]['dirty']))
+            funcs_for_attr.update(funcs_for_attr_gen)
     func_extract_file = open(os.path.join(funcs_directory, f"funcs_zgen_{attr}.txt"), 'w', encoding='utf-8')
     temp_clean_flist_str = "\n".join(funcs_for_attr[attr]['clean'])
     func_extract_file.write(temp_clean_flist_str)
@@ -295,25 +227,11 @@ def gen_err_funcs(attr, err_gen_dict):
 
 
 def execute_func(function_code, val, attr):
-    exec_globals = dict(globals())
-    exec_globals.update({
-        're': re,
-        'math': math,
-        'string': string,
-        'datetime': _dt_mod.datetime,
-        'np': np,
-        'pd': pd,
-    })
+    # Define a local scope to execute our function
     local_scope = {}
-    exec(function_code, exec_globals, local_scope)
-    exec_globals.update(local_scope)
-    candidates = [
-        v for k, v in local_scope.items()
-        if callable(v) and ('is_clean' in k or 'is_dirty' in k)
-    ]
-    if not candidates:
-        candidates = [v for v in local_scope.values() if callable(v)]
-    function = candidates[-1]
+    exec(function_code, globals(), local_scope)
+    function_name = list(local_scope.keys())[0]
+    function = local_scope[function_name]
     return function(val, attr)
 
 
@@ -379,8 +297,7 @@ def normalize_string(s):
     
     
 def process_attr_train_feat(attr, dirty_csv, det_right_list, det_wrong_list, related_attrs_dict, err_gen_dict, funcs_for_attr, feature_all_dict, resp_path):
-    ft_path = os.environ.get('FASTTEXT_MODEL', './cc.en.300.bin')
-    fasttext_model = fasttext.load_model(ft_path)
+    fasttext_model = fasttext.load_model(os.environ.get('FASTTEXT_MODEL', './cc.en.300.bin'))
     fasttext_dimension = len(dirty_csv.columns) 
     if fasttext_model.get_dimension() != fasttext_dimension:
         fasttext.util.reduce_model(fasttext_model, fasttext_dimension)  
@@ -393,9 +310,9 @@ def task_distri_analys(attr, analyzer, dist_dir):
     distr_prompt_file = os.path.join(dist_dir, f'prompt_distri_analys_{attr}.txt')
     llm_prompt, examples = analyzer.generate_llm_prompt(attr)
     llm_response = get_ans_from_llm(llm_prompt, api_use=API_USE)
-    analyze_content = str(analyzer.analyze_data(attr, llm_response, output_file))
+    analyze_content = analyzer.analyze_data(attr, llm_response, output_file)
     with open(distr_prompt_file, 'w', encoding='utf-8') as f:
-        f.write(str(llm_prompt))
+        f.write(llm_prompt)
     with open(os.path.join(dist_dir, f'distri_analys_{attr}.txt'), 'w', encoding='utf-8') as f:
         f.write(analyze_content)
     return attr, analyze_content
@@ -412,8 +329,7 @@ def single_val_feat(val, fasttext_m, funcs_for_attr, attr, idx, all_attrs, featu
             fasttext_feat = feature_all_dict[(idx, all_attrs.index(attr))].get('fasttext_feat', [])
             if len(fasttext_feat) == 0 or len(fasttext_feat) < len(all_attrs):
                 fasttext_feat = []
-                ft_path = os.environ.get('FASTTEXT_MODEL', './cc.en.300.bin')
-                fasttext_m = fasttext.load_model(ft_path)
+                fasttext_m = fasttext.load_model(os.environ.get('FASTTEXT_MODEL', './cc.en.300.bin'))
                 fasttext_dimension = len(all_attrs)  
                 if fasttext_m.get_dimension() != fasttext_dimension:
                     fasttext.util.reduce_model(fasttext_m, fasttext_dimension)  
@@ -421,8 +337,7 @@ def single_val_feat(val, fasttext_m, funcs_for_attr, attr, idx, all_attrs, featu
                     fasttext_feat.extend(fasttext_m.get_word_vector(str(a_val)))
             feature.extend(fasttext_feat)
         else:
-            ft_path = os.environ.get('FASTTEXT_MODEL', './cc.en.300.bin')
-            fasttext_m = fasttext.load_model(ft_path)
+            fasttext_m = fasttext.load_model(os.environ.get('FASTTEXT_MODEL', './cc.en.300.bin'))
             fasttext_dimension = len(all_attrs)  
             if fasttext_m.get_dimension() != fasttext_dimension:
                 fasttext.util.reduce_model(fasttext_m, fasttext_dimension)  
@@ -448,12 +363,10 @@ def prep_train_feat(attr, dirty_csv, det_right_list, det_wrong_list, related_att
         feature = single_val_feat(val, fasttext_m, funcs_for_attr, attr, -1, list(dirty_csv.columns), feature_all_dict, resp_path)
         feature_list.append(feature)
         label_list.append(1)
-    target_cols = [attr] + related_attrs
     for val in tqdm(err_gen_dict[attr]['dirty'], ncols=120, desc=f"Processing {attr} generated errors"):
-        if not isinstance(val, dict) or attr not in val:
+        if not isinstance(val, dict) or len(val.keys()) != len([attr]+related_attrs):
             continue
-        norm_val = {col: str(val.get(col, 'nan')) for col in target_cols}
-        feature = single_val_feat(norm_val, fasttext_m, funcs_for_attr, attr, -1, list(dirty_csv.columns), feature_all_dict, resp_path)
+        feature = single_val_feat(val, fasttext_m, funcs_for_attr, attr, -1, list(dirty_csv.columns), feature_all_dict, resp_path)
         feature_list.append(feature)
         label_list.append(1)
     return feature_list, label_list
@@ -499,11 +412,6 @@ def train_model(attr, feature_list, label_list, num_epochs):
     
     feat_np = np.array(feature_list)
     label_np = np.array(label_list)
-    unique_labels = np.unique(label_np)
-    if len(unique_labels) < 2:
-        if len(unique_labels) == 1 and unique_labels[0] == 1:
-            return attr, "FALLBACK_STAGE1", 'mlp', 'optimizer', "FALLBACK_STAGE1", 0
-        return attr, None, 'mlp', 'optimizer', "None", 0
     
     input_dim = feat_np.shape[1]  
     
@@ -555,9 +463,8 @@ def process_cluster(n_method, CLUSTER_READ, dataset, read_path, resp_path, dirty
     center_value_dict = {}  
     feature_all_dict = defaultdict(default_dict_of_lists)
     if not CLUSTER_READ:
-        cluster_method = config.get('model', {}).get('cluster_method', 'KMeans') if 'config' in globals() else 'KMeans'
         with multiprocessing.Pool(len(all_attrs)) as pool:
-            results = [pool.apply_async(cluster, args=(dataset, cluster_method, n_method, col, related_attrs_dict, pre_funcs_for_attr, resp_path)) for col in range(len(all_attrs))]
+            results = [pool.apply_async(cluster, args=(dataset, 'RANDOM', n_method, col, related_attrs_dict, pre_funcs_for_attr, resp_path)) for col in range(len(all_attrs))]
             for result in results:
                 col, center_list, cluster_list, val_feat_dict, feature_dict_attr = result.get()
                 cluster_list.insert(0, center_list)
@@ -712,101 +619,42 @@ def measure_llm_label(resp_path, clean_csv, all_attrs, related_attrs_dict, gt_wr
 
 
 def err_pat_in_text_attr(attr):
-    pattern = fr'"value_row"\s*:\s*("(?:\\.|[^"\\])*")\s*,\s*"error_analysis"\s*:\s*"(?:\\.|[^"\\])*"\s*,\s*"has_error_in_{re.escape(attr)}_value"\s*:\s*true'
+    pattern = fr'"value_row"\s*:\s*("(?:\\.|[^"\\])*")\s*,\s*"error_analysis"\s*:\s*"(?:\\.|[^"\\])*"\s*,\s*"has_error_in_{attr}_value"\s*:\s*true'
     return pattern
 
 
 def right_pat_in_text_attr(attr):
-    pattern = fr'"value_row"\s*:\s*("(?:\\.|[^"\\])*")\s*,\s*"error_analysis"\s*:\s*"(?:\\.|[^"\\])*"\s*,\s*"has_error_in_{re.escape(attr)}_value"\s*:\s*false'
+    pattern = fr'"value_row"\s*:\s*("(?:\\.|[^"\\])*")\s*,\s*"error_analysis"\s*:\s*"(?:\\.|[^"\\])*"\s*,\s*"has_error_in_{attr}_value"\s*:\s*false'
     return pattern
 
 
-def _canon_value_row(val_obj):
-    if isinstance(val_obj, dict):
-        return json.dumps({str(k): str(v) for k, v in val_obj.items()}, sort_keys=True, ensure_ascii=False)
-    if isinstance(val_obj, str):
-        s = val_obj.strip()
-        for parser in (json.loads, ast.literal_eval):
-            try:
-                parsed = parser(s)
-                if isinstance(parsed, dict):
-                    return json.dumps({str(k): str(v) for k, v in parsed.items()}, sort_keys=True, ensure_ascii=False)
-            except Exception:
-                pass
-        return normalize_string(s)
-    return normalize_string(str(val_obj))
-
-
 def extract_llm_label_res(all_attrs, error_checking_res_directory, cluster_index_dict, center_value_dict):
-    all_extracted_values = defaultdict(set)
-    decoder = json.JSONDecoder()
+    all_extracted_values = defaultdict(list)
     for attr in all_attrs:
-        err_key = f"has_error_in_{attr}_value"
+        content = ""
         with open(os.path.join(error_checking_res_directory, f'error_checking_{attr}.txt'), 'r', encoding='utf-8') as f:
-            raw_content = f.read()
-
-        wrong_canon = set()
-        right_canon = set()
-
-        # 1. Structured JSON scan (handles single-line, multi-line, escaped quotes, any key order)
-        idx = 0
-        n = len(raw_content)
-        while idx < n:
-            brace_pos = raw_content.find('{', idx)
-            if brace_pos == -1:
-                break
-            try:
-                obj, end_pos = decoder.raw_decode(raw_content, brace_pos)
-                idx = end_pos
-                entries = []
-                if isinstance(obj, dict):
-                    if isinstance(obj.get('entries'), list):
-                        entries.extend(e for e in obj['entries'] if isinstance(e, dict))
-                    elif 'value_row' in obj and err_key in obj:
-                        entries.append(obj)
-                for entry in entries:
-                    if 'value_row' not in entry or err_key not in entry:
-                        continue
-                    canon = _canon_value_row(entry['value_row'])
-                    flag = entry[err_key]
-                    is_err = (flag is True) or (isinstance(flag, str) and flag.strip().lower() == 'true')
-                    is_clean = (flag is False) or (isinstance(flag, str) and flag.strip().lower() == 'false')
-                    if is_err:
-                        wrong_canon.add(canon)
-                    elif is_clean:
-                        right_canon.add(canon)
-            except Exception:
-                idx = brace_pos + 1
-
-        # 2. Fallback whitespace-tolerant regex for any truncated/malformed JSON blocks
-        content = raw_content.replace('\\+', '').replace('\\n', '\n')
-        for m in re.finditer(err_pat_in_text_attr(attr), content, re.IGNORECASE):
-            try:
-                unquoted = json.loads(m.group(1))
-            except Exception:
-                unquoted = m.group(1).strip('"')
-            wrong_canon.add(_canon_value_row(unquoted))
-        for m in re.finditer(right_pat_in_text_attr(attr), content, re.IGNORECASE):
-            try:
-                unquoted = json.loads(m.group(1))
-            except Exception:
-                unquoted = m.group(1).strip('"')
-            right_canon.add(_canon_value_row(unquoted))
-
-        all_extracted_values[attr] = wrong_canon - right_canon
-
-    res_dict = {}
+            content = f.read()
+        content = content.replace('\\+', '').replace('\\n', '\n')
+        wrong_pattern = err_pat_in_text_attr(attr)
+        matches = re.finditer(wrong_pattern, content)
+        all_extracted_values[attr].extend([match.group(1).replace("':'", "': '").replace(',', ', ').replace(',  ', ', ').replace('"', "'") for match in matches])
+        all_extracted_values[attr] = [normalize_string(match).replace('"{', '{', 1)[:-1] for match in all_extracted_values[attr]]
+        all_extracted_values[attr] = list(set(all_extracted_values[attr])) 
+        # # try handling conflictions
+        right_pattern = right_pat_in_text_attr(attr)
+        right_matches = re.finditer(right_pattern, content)
+        right_matches = [match.group(1).replace("':'", "': '").replace(',', ', ').replace(',  ', ', ').replace('"', "'") for match in right_matches]
+        right_matches = [normalize_string(match).replace('"{', '{', 1)[:-1] for match in right_matches]
+        all_extracted_values[attr] = [extr_vals for extr_vals in all_extracted_values[attr] if extr_vals not in right_matches]
     for key, value in center_value_dict.items():
         temp_list = []
-        for i in range(len(value)):
-            if _canon_value_row(value[i]) in all_extracted_values[key]:
+        for i in range(len(value)): 
+            if normalize_string(str(value[i])) in all_extracted_values[key]:
                 temp_list.append((cluster_index_dict[key][0][i], value[i], 1))
             else:
                 temp_list.append((cluster_index_dict[key][0][i], value[i], 0))
-        res_dict[key] = temp_list
-    if 'center_index_value_label_dict' in globals() and isinstance(globals()['center_index_value_label_dict'], dict):
-        globals()['center_index_value_label_dict'].update(res_dict)
-    return res_dict
+        center_index_value_label_dict[key] = temp_list
+    return center_index_value_label_dict
 
 
 def label_prop(resp_path, dirty_path, clean_path, cluster_index_dict, center_index_value_label_dict):
@@ -973,7 +821,7 @@ if __name__ == "__main__":
     for set_num, dataset in zip(set_num_list, dataset_list):
         for err_rate in err_rate_list:
             read_path = ''
-            if any([PRE_FUNC_READ, DISTRI_ANALYSIS_READ, RELATED_ATTRS_READ, CLUSTER_READ, GUIDE_READ, ERROR_CHECKING_READ, FUNC_READ]):
+            if any([PRE_FUNC_READ, DISTRI_ANALYSIS_READ, RELATED_ATTRS_READ, CLUSTER_READ, GUIDE_READ, ERROR_CHECKING_READ, FUNC_READ, ERR_GEN_READ]):
                 read_path = read_path_dict[f'{dataset}{err_rate}-{set_num}']
             read_guide_path = os.path.join(read_path, 'guide_refine')
             read_error_checking_path = os.path.join(read_path, 'error_checking')
@@ -1080,12 +928,6 @@ if __name__ == "__main__":
                 process_gen_err_data(ERR_GEN_USE, ERR_GEN_READ, read_err_gen_path, err_gen_directory, dirty_csv, all_attrs, related_attrs_dict, center_index_value_label_dict, err_gen_dict, logger)
             total_time += t.duration
             
-            # Inherit preliminary clean functions (funcs_pre) when an attribute had 0 labeled errors in centers
-            if PRE_FUNC_USE:
-                for attr in all_attrs:
-                    if len(funcs_for_attr[attr]['clean']) == 0 and len(pre_funcs_for_attr.get(attr, {}).get('clean', [])) > 0:
-                        funcs_for_attr[attr]['clean'].extend(list(dict.fromkeys(pre_funcs_for_attr[attr]['clean'])))
-
             func_num = 0
             for attr in all_attrs:
                 func_num += len(funcs_for_attr[attr]['clean'])
@@ -1115,33 +957,28 @@ if __name__ == "__main__":
 
             # use init_det_right_dict to filter funcs_for_attr
             for attr in all_attrs:
-                if len(init_det_right_dict[attr]) == 0:
-                    continue
-                kept_funcs = []
                 for func in funcs_for_attr[attr]['clean']:
                     pass_num = 0
+                    if len(init_det_right_dict[attr]) == 0:
+                        continue
                     for val in init_det_right_dict[attr]:
                         if handle_func_exec(func, val[1], attr) == 1:
                             pass_num += 1
-                    if float(pass_num / len(init_det_right_dict[attr])) >= 0.5:
-                        kept_funcs.append(func)
-                funcs_for_attr[attr]['clean'] = kept_funcs
+                    if float(pass_num / len(init_det_right_dict[attr])) < 0.5:
+                        funcs_for_attr[attr]['clean'].remove(func)
             
             # use filtered funcs_for_attr to filter all det_right_list, with pass_num < 0.5
             for attr in all_attrs:
                 if len(funcs_for_attr[attr]['clean']) == 0:
                     continue
-                to_remove = set()
                 for val in init_det_right_dict[attr]:
+                    flag = 0
                     pass_num = 0
                     for func in funcs_for_attr[attr]['clean']:
                         if handle_func_exec(func, val[1], attr) == 1:
                             pass_num += 1
-                    if float(pass_num / len(funcs_for_attr[attr]['clean'])) < 0.5:
-                        to_remove.add((val[0], attr))
-                attr_right_total = sum(1 for _, a in det_right_list if a == attr)
-                if to_remove and len(to_remove) < attr_right_total:
-                    det_right_list = [item for item in det_right_list if item not in to_remove]
+                    if float(pass_num / (len(funcs_for_attr[attr]['clean'])+1e-6)) < 0.5:
+                        det_right_list.remove((val[0], attr))
 
             for attr in all_attrs:
                 temp_func_list = []
@@ -1195,10 +1032,7 @@ if __name__ == "__main__":
             det_wrong_list = []
             
             for col, attr in tqdm(enumerate(all_attrs), desc="Making predictions", ncols=120):
-                if model_col.get(attr) == "FALLBACK_STAGE1":
-                    wrong_cells = [(idx, attr) for idx, _ in init_det_wrong_dict[attr]]
-                else:
-                    wrong_cells = make_predictions(col, attr, dirty_csv, model_col, related_attrs_dict, funcs_for_attr, feature_all_dict, resp_path)
+                wrong_cells = make_predictions(col, attr, dirty_csv, model_col, related_attrs_dict, funcs_for_attr, feature_all_dict, resp_path)
                 for cell in wrong_cells:
                     if cell not in det_wrong_list:
                         det_wrong_list.append(cell)

@@ -1,10 +1,7 @@
 import concurrent
 import csv
-import datetime as _dt_mod
-import math
 import os
 import re
-import string
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -67,25 +64,11 @@ def count_attribute_value_pairs(csv_filepath):
 
 
 def execute_func(function_code, val, attr):
-    exec_globals = dict(globals())
-    exec_globals.update({
-        're': re,
-        'math': math,
-        'string': string,
-        'datetime': _dt_mod.datetime,
-        'np': np,
-        'pd': pd,
-    })
+    # Define a local scope to execute our function
     local_scope = {}
-    exec(function_code, exec_globals, local_scope)
-    exec_globals.update(local_scope)
-    candidates = [
-        v for k, v in local_scope.items()
-        if callable(v) and ('is_clean' in k or 'is_dirty' in k)
-    ]
-    if not candidates:
-        candidates = [v for v in local_scope.values() if callable(v)]
-    function = candidates[-1]
+    exec(function_code, globals(), local_scope)
+    function_name = list(local_scope.keys())[0]
+    function = local_scope[function_name]
     return function(val, attr)
 
 
@@ -243,8 +226,7 @@ def feat_gen(dataset, col_num, col_name, related_attrs_dict, pre_funcs_for_attr,
                 cell_pat_stats[attr][pat] += count
 
     # get fasttext_list
-    ft_path = os.environ.get('FASTTEXT_MODEL', './cc.en.300.bin')
-    model = fasttext.load_model(ft_path)
+    model = fasttext.load_model(os.environ.get('FASTTEXT_MODEL', './cc.en.300.bin'))
     fasttext_dimension = len(all_attrs)
     if model.get_dimension() != fasttext_dimension:
         fasttext.util.reduce_model(model, fasttext_dimension)
@@ -283,9 +265,8 @@ def feat_gen(dataset, col_num, col_name, related_attrs_dict, pre_funcs_for_attr,
                                     dirty_csv.iloc[row, col_num], resp_path)
         feature_list.append(feature)
         feature_all_dict.update(feat_single_dict_tmp)
-    feat_arr = np.nan_to_num(np.array(feature_list, dtype=float), nan=0.0, posinf=0.0, neginf=0.0)
     scaler = MinMaxScaler()
-    feature_list = scaler.fit_transform(feat_arr)
+    feature_list = scaler.fit_transform(np.array(feature_list))
     # feature_dict[col] = np.array(feature_list)  
     return np.array(feature_list), feature_all_dict
 
@@ -307,21 +288,12 @@ def cluster(dataset, cluster_method, n_method, col_num, related_attrs_dict, pre_
         n_clusters = len(dirty_csv.loc[:, [col_name] + related_attrs].drop_duplicates())
 
     if cluster_method == 'KMeans':
-        kmeans = KMeans(n_clusters=n_clusters, random_state=42, n_init=10)
+        kmeans = KMeans(n_clusters=n_clusters, random_state=42)
         kmeans.fit(feat)
         labels = kmeans.labels_
         cluster_centers = kmeans.cluster_centers_
-        closest = []
-        clusters = []
-        for i in range(n_clusters):
-            cluster_indices = np.where(labels == i)[0]
-            if len(cluster_indices) == 0:
-                continue
-            cluster_points = feat[cluster_indices]
-            distances = np.linalg.norm(cluster_points - cluster_centers[i], axis=1)
-            closest_idx_in_cluster = int(cluster_indices[np.argmin(distances)])
-            closest.append(closest_idx_in_cluster)
-            clusters.append(cluster_indices.tolist())
+        closest, _ = pairwise_distances_argmin_min(cluster_centers, feat)
+        clusters = [np.where(labels == i)[0].tolist() for i in range(n_clusters)]
     elif cluster_method == 'RANDOM':
         np.random.seed(0)
         closest = np.random.choice(len(feat), size=n_clusters, replace=False)
